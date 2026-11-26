@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>CYMIND Inventory</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101215">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <style>
+    html, body { margin: 0; height: 100%; background: #101215; color: #e6e7ea; font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; overflow: hidden; }
+    #app { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #101215; }
+    /* shown until the app says it's ready (and again if it never does) */
+    #splash { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; background: #101215; z-index: 5; text-align: center; padding: 24px; }
+    #splash img { width: 120px; height: 120px; border-radius: 26px; }
+    #splash .msg { color: #8c93a0; max-width: 420px; line-height: 1.5; }
+    #splash .btns { display: none; flex-direction: column; gap: 10px; width: min(320px, 90vw); }
+    #splash.stuck .btns { display: flex; }
+    #splash.hidden { display: none; }
+    .btn { display: block; padding: 15px; border-radius: 12px; border: 0; font: inherit; font-weight: 700; font-size: 16px; text-decoration: none; text-align: center; cursor: pointer; }
+    .btn.p { background: #d9a441; color: #16181b; }
+    .btn.s { background: #22262d; color: #e6e7ea; }
+    /* camera */
+    #cam { position: fixed; inset: 0; z-index: 10; background: #000; display: none; }
+    #cam.on { display: block; }
+    #cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .frame { position: absolute; left: 50%; top: 42%; width: min(62vw, 300px); height: min(62vw, 300px); transform: translate(-50%, -50%); border: 3px solid rgba(255,255,255,.9); border-radius: 18px; box-shadow: 0 0 0 9999px rgba(0,0,0,.35); }
+    .frame.hit { border-color: #22c55e; }
+    #cam-msg { position: absolute; left: 0; right: 0; top: calc(42% + min(31vw, 150px) + 18px); text-align: center; color: #fff; font-weight: 600; padding: 0 20px; text-shadow: 0 1px 3px #000; }
+    .bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 8px; padding: 14px; padding-bottom: max(14px, env(safe-area-inset-bottom)); background: linear-gradient(transparent, rgba(0,0,0,.85)); }
+    .bar .btn { flex: 1; }
+  </style>
+</head>
+<body>
+  <!-- ======= The one thing to set: your Apps Script web app link (ends in /exec) ======= -->
+  <script>const APP_URL = 'https://script.google.com/macros/s/AKfycbxcUR0vvf5rlPbGpeCyIPo0xUGG_HW9g1elpoNWjvlFZSYZmJuNY9hq8WeHEqHn33LG/exec';</script>
+
+  <iframe id="app" allow="camera; clipboard-read; clipboard-write; fullscreen" referrerpolicy="no-referrer-when-downgrade"></iframe>
+
+  <div id="splash">
+    <img src="icon-192.png" alt="">
+    <div class="msg" id="splash-msg">Starting…</div>
+    <div class="btns">
+      <a class="btn p" id="btn-login" href="https://accounts.google.com/ServiceLogin" target="_blank" rel="noopener">Log in to Google</a>
+      <button class="btn s" onclick="reloadApp()">Try again</button>
+      <a class="btn s" id="btn-direct" target="_blank" rel="noopener">Open the app directly</a>
+    </div>
+  </div>
+
+  <div id="cam">
+    <video id="video" playsinline muted autoplay></video>
+    <div class="frame" id="frame"></div>
+    <div id="cam-msg">Point the camera at the code</div>
+    <div class="bar">
+      <button class="btn s" id="torch">💡 Light</button>
+      <button class="btn s" id="photo">Photo</button>
+      <button class="btn p" onclick="closeCam()">Close</button>
+    </div>
+    <input type="file" accept="image/*" capture="environment" id="file" style="display:none">
+  </div>
+
+  <script>
+  // =====================================================================
+  // CYMIND launcher: shows the inventory app full screen and lends it the
+  // camera (Google's frame around Apps Script apps doesn't allow it).
+  // Talks to the app with postMessage:
+  //   launcher → app : { cymind: 'hello' }                 (so the app knows it's here)
+  //   app → launcher : { cymind: 'ready' }                 (app loaded = logged in)
+  //   app → launcher : { cymind: 'scan', id }              (📷 tapped)
+  //   launcher → app : { cymind: 'code', id, code } / { cymind: 'cancel', id }
+  // Nothing else passes through here — no data, no keys.
+  // =====================================================================
+  const iframe = document.getElementById('app'), splash = document.getElementById('splash');
+  let ready = false, helloTimer = null, stuckTimer = null;
+
+  if (!/^https:\/\/script\.google(usercontent)?\.com\//.test(APP_URL)) {
+    document.getElementById('splash-msg').textContent = 'Set APP_URL in index.html to your web app link (ends in /exec).';
+  } else {
+    document.getElementById('btn-direct').href = APP_URL;
+    loadApp();
+  }
+  function loadApp() {
+    ready = false;
+    splash.classList.remove('hidden', 'stuck');
+    document.getElementById('splash-msg').textContent = 'Starting…';
+    iframe.src = APP_URL;
+    // say hello until the app answers (it lives a few frames deep inside Google's page)
+    clearInterval(helloTimer);
+    helloTimer = setInterval(() => sendAll({ cymind: 'hello' }), 700);
+    clearTimeout(stuckTimer);
+    stuckTimer = setTimeout(() => {
+      if (ready) return;
+      splash.classList.add('stuck');
+      document.getElementById('splash-msg').innerHTML = 'The app didn\'t open here.<br>Most often you\'re not logged into your Google account in this browser — log in, then tap Try again.';
+    }, 20000);
+  }
+  function reloadApp() { loadApp(); }
+
+  // postMessage into every frame inside the app frame (Google nests the app 2 levels down)
+  function sendAll(msg, win) {
+    win = win || iframe.contentWindow;
+    if (!win) return;
+    try { win.postMessage(msg, '*'); } catch (e) {}
+    try { for (let i = 0; i < win.frames.length; i++) sendAll(msg, win.frames[i]); } catch (e) {}
+  }
+
+  let scanReq = null;   // { id, source }
+  window.addEventListener('message', e => {
+    const d = e.data;
+    if (!d || typeof d !== 'object' || !d.cymind) return;
+    if (!/(^|\.)google(usercontent)?\.com$/.test(new URL(e.origin).hostname)) return;   // only from the app
+    if (d.cymind === 'ready') {
+      ready = true; splash.classList.add('hidden');
+      clearInterval(helloTimer); clearTimeout(stuckTimer);
+      try { e.source.postMessage({ cymind: 'hello' }, '*'); } catch (err) {}
+    }
+    if (d.cymind === 'scan') { scanReq = { id: d.id, source: e.source }; openCam(); }
+  });
+  function reply(msg) {
+    if (!scanReq) return;
+    msg.id = scanReq.id;
+    try { scanReq.source.postMessage(msg, '*'); } catch (e) { sendAll(msg); }
+    scanReq = null;
+  }
+
+  // ---------------- camera ----------------
+  const ZXING = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
+  let stream = null, loopT = null, zxReader = null, zxP = null, done = false;
+  const cam = document.getElementById('cam'), video = document.getElementById('video');
+  const msg = t => { document.getElementById('cam-msg').textContent = t; };
+  function loadZxing() {
+    if (window.ZXing) return Promise.resolve(window.ZXing);
+    if (zxP) return zxP;
+    zxP = new Promise((res, rej) => { const s = document.createElement('script'); s.src = ZXING; s.onload = () => res(window.ZXing); s.onerror = () => { zxP = null; rej(); }; document.head.appendChild(s); });
+    return zxP;
+  }
+  function hints(Z) {
+    const h = new Map(), F = Z.BarcodeFormat;
+    h.set(Z.DecodeHintType.POSSIBLE_FORMATS, [F.DATA_MATRIX, F.QR_CODE, F.CODE_128, F.CODE_39, F.EAN_13, F.EAN_8, F.UPC_A, F.ITF]);
+    h.set(Z.DecodeHintType.TRY_HARDER, true);
+    return h;
+  }
+  function detector() {
+    if (!('BarcodeDetector' in window)) return Promise.resolve(null);
+    return BarcodeDetector.getSupportedFormats().then(f => {
+      const want = ['data_matrix', 'qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'upc_a', 'itf'].filter(x => f.indexOf(x) !== -1);
+      return want.indexOf('data_matrix') !== -1 ? new BarcodeDetector({ formats: want }) : null;
+    }).catch(() => null);
+  }
+  function found(code) {
+    if (done || !code) return;
+    done = true;
+    document.getElementById('frame').classList.add('hit');
+    try { navigator.vibrate && navigator.vibrate(80); } catch (e) {}
+    setTimeout(() => { stopCam(); reply({ cymind: 'code', code: String(code).trim() }); }, 120);
+  }
+  function openCam() {
+    done = false;
+    document.getElementById('frame').classList.remove('hit');
+    cam.classList.add('on');
+    msg('Point the camera at the code');
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false }).then(st => {
+      stream = st; video.srcObject = st; video.play().catch(() => {});
+      const tr = st.getVideoTracks()[0], caps = tr.getCapabilities ? tr.getCapabilities() : {};
+      document.getElementById('torch').style.display = caps.torch ? '' : 'none';
+      if (caps.focusMode && caps.focusMode.indexOf('continuous') !== -1) tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      return detector().then(det => {
+        if (det) {
+          const loop = () => { if (done || !stream) return; det.detect(video).then(r => { if (r && r.length) found(r[0].rawValue); else loopT = setTimeout(loop, 100); }).catch(() => { loopT = setTimeout(loop, 250); }); };
+          loop();
+        } else {
+          msg('Loading the code reader…');
+          return loadZxing().then(Z => {
+            msg('Point the camera at the code');
+            zxReader = new Z.BrowserMultiFormatReader(hints(Z), 150);
+            zxReader.decodeFromStream(st, video, res => { if (res) found(res.getText()); }).catch(() => {});
+          });
+        }
+      });
+    }).catch(err => msg('No camera access (' + (err && err.name || 'blocked') + '). Allow the camera for this app in the phone\'s settings, or tap Photo.'));
+  }
+  function stopCam() {
+    clearTimeout(loopT); loopT = null;
+    if (zxReader) { try { zxReader.reset(); } catch (e) {} zxReader = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    cam.classList.remove('on'); delete cam.dataset.torch;
+  }
+  function closeCam() { stopCam(); reply({ cymind: 'cancel' }); }
+  document.getElementById('torch').onclick = () => {
+    const tr = stream && stream.getVideoTracks()[0]; if (!tr) return;
+    const on = !cam.dataset.torch;
+    tr.applyConstraints({ advanced: [{ torch: on }] }).then(() => { if (on) cam.dataset.torch = '1'; else delete cam.dataset.torch; }).catch(() => {});
+  };
+  document.getElementById('photo').onclick = () => document.getElementById('file').click();
+  document.getElementById('file').onchange = e => {
+    const f = e.target.files && e.target.files[0]; e.target.value = ''; if (!f) return;
+    msg('Reading the photo…');
+    detector().then(det => {
+      if (det && window.createImageBitmap) return createImageBitmap(f).then(b => det.detect(b)).then(r => { if (r && r.length) return r[0].rawValue; throw 0; });
+      return loadZxing().then(Z => { const u = URL.createObjectURL(f); return new Z.BrowserMultiFormatReader(hints(Z)).decodeFromImageUrl(u).then(r => { URL.revokeObjectURL(u); return r.getText(); }); });
+    }).then(found).catch(() => msg('No code found in the photo — get closer, with more light'));
+  };
+  // Android back button closes the camera first
+  history.pushState({ cam: 0 }, '');
+  window.addEventListener('popstate', () => { if (cam.classList.contains('on')) { closeCam(); history.pushState({ cam: 0 }, ''); } });
+
+  // installable + opens instantly
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  </script>
+</body>
+</html>
